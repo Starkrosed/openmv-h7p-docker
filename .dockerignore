@@ -1,0 +1,6 @@
+.claude
+__pycache__
+*.pyc
+*.png
+alerts
+.git

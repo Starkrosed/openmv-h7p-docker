@@ -1,0 +1,18 @@
+# 本地密钥与运行时配置
+.env
+.env.*
+!.env.example
+.omv.local
+
+# 运行产物与抓拍照片（可能包含现场画面/隐私）
+alerts/
+*.png
+*.jpg
+*.jpeg
+*.log
+
+# 工具与缓存目录
+.claude/
+__pycache__/
+*.py[cod]
+.DS_Store
