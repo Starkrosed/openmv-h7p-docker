@@ -17,6 +17,7 @@ usage() {
   OMV_GUI=1             等价于 --gui
   OMV_PRIVILEGED=1      以特权模式运行容器（调试用，谨慎使用）
   OMV_IMAGE=<name>      使用其他镜像名（默认 openmv-h7p:latest）
+  OMV_PREVIEW_PORT=<N>  preview 网页图传端口（默认 8088）
 
 子命令:
   build                 构建/重新构建镜像 openmv-h7p:latest
@@ -26,10 +27,12 @@ usage() {
   run <script.py> [...] 在 OpenMV 上运行脚本，其余参数原样传给 omv_run.py
   capture <script.py> [out.png]
                         运行脚本并抓取一帧保存为 PNG（默认 capture.png）
+  preview [script.py] [参数...]
+                        启动浏览器实时 MJPEG 图传（默认 watch_alert.py，端口 8088）
   repl [port]           通过 mpremote 连接 REPL（默认 auto）
   watch [参数...]       启动人像/移动监控并通过 QQ 邮箱发送抓拍告警（默认 watch_alert.py）
-  stop                  停止后台/其他终端正在运行的监控容器（openmv-watch）
-  status                查看监控容器运行状态与最近日志
+  stop                  停止后台/其他终端正在运行的监控或预览容器
+  status                查看监控/预览容器运行状态与最近日志
   flash <firmware.bin>  dfu-util 刷写固件，例如 flash firmware.bin
   help | --help | -h    显示本帮助
 
@@ -39,6 +42,7 @@ usage() {
   ./scripts/omv.sh run examples/cam_smoke.py --timeout 8
   ./scripts/omv.sh capture examples/cam_smoke.py capture.png
   ./scripts/omv.sh repl
+  ./scripts/omv.sh preview test.py
   ./scripts/omv.sh watch --test-email
   ./scripts/omv.sh watch --cooldown 60
   ./scripts/omv.sh flash OpenMV_Firmware_v5.0.0.bin
@@ -166,15 +170,24 @@ repl_cmd() {
         mpremote connect "${port}" repl
 }
 
-watch_cmd() {
-    local cname="${OMV_WATCH_CONTAINER:-openmv-watch}"
-    if docker ps -a --format '{{.Names}}' | grep -qx "${cname}"; then
-        if docker ps --format '{{.Names}}' | grep -qx "${cname}"; then
-            echo "错误: 监控容器 ${cname} 已在运行中；如需先停止请执行: $0 stop" >&2
+ensure_serial_free() {
+    local target="$1"
+    local running
+    for name in "${OMV_WATCH_CONTAINER:-openmv-watch}" "${OMV_PREVIEW_CONTAINER:-openmv-preview}"; do
+        running=$(docker ps --format '{{.Names}}' | grep -x "${name}" || true)
+        if [ -n "${running}" ]; then
+            echo "错误: 容器 ${name} 正在占用 OpenMV 串口；如需先停止请执行: $0 stop" >&2
             exit 1
         fi
-        docker rm -f "${cname}" >/dev/null 2>&1 || true
+    done
+    if docker ps -a --format '{{.Names}}' | grep -qx "${target}"; then
+        docker rm -f "${target}" >/dev/null 2>&1 || true
     fi
+}
+
+watch_cmd() {
+    local cname="${OMV_WATCH_CONTAINER:-openmv-watch}"
+    ensure_serial_free "${cname}"
 
     # 支持从 gitignored 的 .omv.local 读取本机私有覆盖配置（如 OMV_MAIL_ENV_FILE / OMV_ALERT_TO）
     if [ -f "${ROOT_DIR}/.omv.local" ]; then
@@ -199,27 +212,63 @@ watch_cmd() {
         python3 scripts/omv_watch.py "$@"
 }
 
+preview_cmd() {
+    local cname="${OMV_PREVIEW_CONTAINER:-openmv-preview}"
+    ensure_serial_free "${cname}"
+
+    local script="watch_alert.py"
+    if [ $# -ge 1 ] && [[ "$1" != -* ]]; then
+        script="$1"
+        shift
+    fi
+
+    local http_port="${OMV_PREVIEW_PORT:-8088}"
+    local prev=""
+    for arg in "$@"; do
+        if [ "${prev}" = "--http-port" ]; then
+            http_port="${arg}"
+            prev=""
+        elif [[ "${arg}" == --http-port=* ]]; then
+            http_port="${arg#*=}"
+        else
+            prev="${arg}"
+        fi
+    done
+
+    add_common_args
+    exec docker run --rm --init --name "${cname}" \
+        -p "127.0.0.1:${http_port}:${http_port}" \
+        "${DOCKER_ARGS[@]}" "${IMAGE}" \
+        python3 scripts/omv_preview.py --script "${script}" "$@"
+}
+
 stop_cmd() {
-    local cname="${OMV_WATCH_CONTAINER:-openmv-watch}"
-    if docker ps --format '{{.Names}}' | grep -qx "${cname}"; then
-        echo "正在停止监控容器 ${cname} ..."
-        docker stop -t 5 "${cname}" >/dev/null
-        echo "已停止监控。"
-    elif docker ps -a --format '{{.Names}}' | grep -qx "${cname}"; then
-        docker rm -f "${cname}" >/dev/null 2>&1 || true
-        echo "已清理已退出的监控容器 ${cname}。"
-    else
-        echo "当前没有运行中的监控容器 (${cname})。"
+    local stopped=0
+    for cname in "${OMV_WATCH_CONTAINER:-openmv-watch}" "${OMV_PREVIEW_CONTAINER:-openmv-preview}"; do
+        if docker ps --format '{{.Names}}' | grep -qx "${cname}"; then
+            echo "正在停止容器 ${cname} ..."
+            docker stop -t 5 "${cname}" >/dev/null
+            echo "已停止 ${cname}。"
+            stopped=1
+        elif docker ps -a --format '{{.Names}}' | grep -qx "${cname}"; then
+            docker rm -f "${cname}" >/dev/null 2>&1 || true
+            echo "已清理已退出容器 ${cname}。"
+            stopped=1
+        fi
+    done
+    if [ "${stopped}" -eq 0 ]; then
+        echo "当前没有运行中的监控或预览容器。"
     fi
 }
 
 status_cmd() {
-    local cname="${OMV_WATCH_CONTAINER:-openmv-watch}"
-    docker ps -a --filter "name=^/${cname}$"
-    if docker ps --format '{{.Names}}' | grep -qx "${cname}"; then
-        echo "=== 最近日志 ==="
-        docker logs --tail 20 "${cname}" 2>&1 || true
-    fi
+    for cname in "${OMV_WATCH_CONTAINER:-openmv-watch}" "${OMV_PREVIEW_CONTAINER:-openmv-preview}"; do
+        docker ps -a --filter "name=^/${cname}$"
+        if docker ps --format '{{.Names}}' | grep -qx "${cname}"; then
+            echo "=== ${cname} 最近日志 ==="
+            docker logs --tail 20 "${cname}" 2>&1 || true
+        fi
+    done
 }
 
 flash_cmd() {
@@ -264,6 +313,7 @@ case "${1:-}" in
     run)        shift; run_cmd "$@" ;;
     capture)    shift; capture_cmd "$@" ;;
     repl)       shift; repl_cmd "$@" ;;
+    preview)    shift; preview_cmd "$@" ;;
     watch)      shift; watch_cmd "$@" ;;
     stop)       stop_cmd ;;
     status)     status_cmd ;;

@@ -6,6 +6,8 @@ mpremote --version
 dfu-util --version | head -n 2
 python3 scripts/omv_run.py --help >/dev/null
 python3 scripts/omv_watch.py --help >/dev/null
+python3 scripts/omv_preview.py --help >/dev/null
 bash -n scripts/omv.sh
-python3 -m py_compile scripts/omv_run.py scripts/mail_alert.py scripts/omv_watch.py examples/cam_smoke.py watch_alert.py
+python3 -m py_compile scripts/omv_run.py scripts/mail_alert.py scripts/omv_watch.py scripts/omv_preview.py examples/cam_smoke.py watch_alert.py test.py tests/test_preview_http.py
+python3 -m unittest discover -s tests -p "test_*.py" -v
 echo "smoke_test OK"

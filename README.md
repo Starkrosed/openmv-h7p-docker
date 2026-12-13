@@ -56,6 +56,10 @@ cp .env.example .env
 ./scripts/omv.sh run test.py --duration 5
 ./scripts/omv.sh capture test.py test_capture.png --delay 2.0
 
+# 浏览器实时 MJPEG 图传预览（在浏览器打开 http://127.0.0.1:8088）
+./scripts/omv.sh preview                  # 默认运行 watch_alert.py
+./scripts/omv.sh preview test.py          # 也可预览指定脚本，按 Ctrl-C 或 ./scripts/omv.sh stop 停止
+
 # 烧录固件（板子需要先进入 DFU/bootloader 模式）
 ./scripts/omv.sh flash OpenMV_Firmware_v5.0.0.bin
 ```

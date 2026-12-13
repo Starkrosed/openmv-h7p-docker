@@ -222,10 +222,7 @@ def _v1_drain_stdout(ser):
     return _v1_read_exact(ser, length).decode("utf-8", errors="replace")
 
 
-def _v1_fb_dump(ser):
-    import numpy as np
-    from PIL import Image
-
+def _v1_fb_dump_raw(ser):
     _v1_cmd(ser, USBDBG_FRAME_SIZE, 12)
     hdr = _v1_read_exact(ser, 12)
     if len(hdr) != 12:
@@ -239,6 +236,12 @@ def _v1_fb_dump(ser):
     buf = _v1_read_exact(ser, num_bytes)
     if len(buf) != num_bytes:
         return None
+    return width, height, bpp, buf
+
+
+def _v1_raw_to_pil(width, height, bpp, buf):
+    import numpy as np
+    from PIL import Image
 
     if bpp == 1:
         y = np.frombuffer(buf, dtype=np.uint8)
@@ -254,6 +257,27 @@ def _v1_fb_dump(ser):
 
     # bpp > 2 表示板端传回了压缩的 JPEG 数据流，直接由 Pillow 解码
     return Image.open(io.BytesIO(buf)).convert("RGB")
+
+
+def _v1_fb_dump(ser):
+    raw = _v1_fb_dump_raw(ser)
+    if raw is None:
+        return None
+    return _v1_raw_to_pil(*raw)
+
+
+def _v1_fb_dump_jpeg(ser, quality=85):
+    """直接读取板端帧缓冲并输出 JPEG 字节；若板端已压缩为 JPEG 则零开销透传。"""
+    raw = _v1_fb_dump_raw(ser)
+    if raw is None:
+        return None
+    width, height, bpp, buf = raw
+    if bpp > 2:
+        return width, height, buf
+    img = _v1_raw_to_pil(width, height, bpp, buf)
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=quality)
+    return width, height, out.getvalue()
 
 
 def _match_workspace_owner(path):
