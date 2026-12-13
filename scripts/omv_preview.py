@@ -297,8 +297,11 @@ def _stream_v2(port: str, script_source: str, args, state: PreviewState):
             pass
         camera.exec(script_source)
         camera.streaming(True)
-        print(f"已连接 OpenMV Protocol V2: {port}", flush=True)
-        state.set_connection(True, protocol="Protocol V2", firmware="v5+")
+        ver = getattr(camera, "verinfo", {}) or {}
+        fw_ver = ver.get("firmware_version")
+        fw_str = f"v{fw_ver[0]}.{fw_ver[1]}.{fw_ver[2]}" if fw_ver else "v5+"
+        print(f"已连接 OpenMV Protocol V2: {port} ({fw_str})", flush=True)
+        state.set_connection(True, protocol="Protocol V2", firmware=fw_str)
 
         try:
             while not state.stop_event.is_set():

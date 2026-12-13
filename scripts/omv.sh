@@ -33,7 +33,7 @@ usage() {
   watch [参数...]       启动人像/移动监控并通过 QQ 邮箱发送抓拍告警（默认 watch_alert.py）
   stop                  停止后台/其他终端正在运行的监控或预览容器
   status                查看监控/预览容器运行状态与最近日志
-  flash <firmware.bin>  dfu-util 刷写固件，例如 flash firmware.bin
+  flash <dir|zip|file>   DFU 刷写固件（支持 v5+ firmware.bin+romfs0.img 或 --bootloader-recovery）
   help | --help | -h    显示本帮助
 
 示例:
@@ -45,7 +45,8 @@ usage() {
   ./scripts/omv.sh preview test.py
   ./scripts/omv.sh watch --test-email
   ./scripts/omv.sh watch --cooldown 60
-  ./scripts/omv.sh flash OpenMV_Firmware_v5.0.0.bin
+  ./scripts/omv.sh flash firmware/v5.0.1 --erase-fs
+  ./scripts/omv.sh flash firmware/v5.0.1/bootloader.bin --bootloader-recovery
 EOF
 }
 
@@ -273,24 +274,14 @@ status_cmd() {
 
 flash_cmd() {
     if [ $# -lt 1 ]; then
-        echo "用法: $0 flash <firmware.bin|dfu> [dfu-util 额外参数，例如 -s 0x08020000:leave]" >&2
+        echo "用法: $0 flash <firmware_dir|firmware.zip|file> [--erase-fs] [--bootloader-recovery] [--dry-run]" >&2
         exit 1
     fi
-    local firmware="$1"
-    shift
-    echo "刷写前请确认固件文件与板卡型号匹配（H7 Plus R3），并确保板子处于 DFU 模式。" >&2
-    echo "注意：若刷写裸 .bin 文件，请按板型固件说明附加 -s <起始地址>:leave（例如 OpenMV 主固件分区）。" >&2
+    echo "刷写前请确认固件与板卡型号匹配（OPENMV4P / H7 Plus），且已备份板内文件。" >&2
+    OMV_PRIVILEGED="${OMV_PRIVILEGED:-1}"
     add_common_args
-    docker run --rm "${DOCKER_ARGS[@]}" "${IMAGE}" bash -c '
-        set -e
-        fw="$1"
-        shift
-        echo "---- dfu-util -l ----"
-        dfu-util -l
-        echo "---- 开始刷写 ----"
-        dfu-util -a 0 "$@" -D "${fw}"
-        echo "---- 刷写完成 ----"
-    ' _ "${firmware}" "$@"
+    docker run --rm "${DOCKER_ARGS[@]}" "${IMAGE}" \
+        python3 scripts/omv_flash.py "$@"
 }
 
 while [ $# -gt 0 ]; do

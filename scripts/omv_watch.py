@@ -37,6 +37,7 @@ def build_parser():
     parser.add_argument("--to", default=None, help="指定收件邮箱（默认使用 PRIMARY_RECEIVER）")
     parser.add_argument("--timeout", type=float, default=5.0, help="串口超时秒数（默认 5.0s）")
     parser.add_argument("--duration", type=float, default=0.0, help="监控持续秒数（0 表示持续运行直到 Ctrl-C）")
+    parser.add_argument("--protocol", choices=("auto", "v1", "v2"), default="auto", help="通信协议版本")
     parser.add_argument("--dry-run", action="store_true", help="只抓图和打印告警日志，不实际发送邮件")
     parser.add_argument("--test-email", action="store_true", help="连通相机抓一帧并发送一封测试告警邮件后退出")
     return parser
@@ -98,14 +99,53 @@ def _handle_alert(payload: dict, img, args, mail_cfg, last_sent_at: float) -> fl
         return last_sent_at
 
 
+def _send_test_email_and_exit(latest_img, args, mail_cfg) -> int:
+    snap_path = _save_snapshot(latest_img, args.save_dir, "test_alert")
+    print(f"[test-email] 已抓拍测试图: {snap_path}")
+    if not args.dry_run:
+        mail_alert.send_alert_email(
+            mail_cfg,
+            alert_type="test",
+            details={"faces": 0, "persons": 0, "motions": 0, "area": 0, "frame": "test", "fps": "-"},
+            image_path=snap_path,
+            subject_prefix="[测试] ",
+        )
+        print(f"[test-email] 测试邮件已成功发送至 {mail_cfg.receiver_email}")
+    return 0
+
+
+def _drain_lines(chunk: str, stdout_buf: str, fetch_fresh_img, state: dict, args, mail_cfg) -> str:
+    stdout_buf += chunk.replace("\r\n", "\n")
+    while "\n" in stdout_buf:
+        line, stdout_buf = stdout_buf.split("\n", 1)
+        line = line.strip()
+        if not line:
+            continue
+        print(line, flush=True)
+        payload = _parse_alert_line(line)
+        if payload is not None:
+            fresh = fetch_fresh_img()
+            if fresh is not None:
+                state["latest_img"] = fresh
+            state["last_sent_at"] = _handle_alert(
+                payload, state["latest_img"], args, mail_cfg, state["last_sent_at"]
+            )
+    return stdout_buf
+
+
 def _watch_v1(port: str, script_source: str, args, mail_cfg) -> int:
     if serial is None:
-        return 2
+        return -1
 
     ser = serial.Serial(port, baudrate=921600, timeout=min(args.timeout, 1.0))
-    latest_img = None
-    last_sent_at = 0.0
+    state = {"latest_img": None, "last_sent_at": 0.0}
     stdout_buf = ""
+
+    def _fetch_fresh_v1():
+        # 先消费可能刚由 snapshot() 写入的上一帧，再等待 ~80ms 抓取带框的当前告警帧
+        _ = omv_run._v1_fb_dump(ser)
+        time.sleep(0.08)
+        return omv_run._v1_fb_dump(ser)
 
     try:
         ser.dtr = True
@@ -136,44 +176,20 @@ def _watch_v1(port: str, script_source: str, args, mail_cfg) -> int:
         while True:
             chunk = omv_run._v1_drain_stdout(ser)
             if chunk:
-                stdout_buf += chunk.replace("\r\n", "\n")
-                while "\n" in stdout_buf:
-                    line, stdout_buf = stdout_buf.split("\n", 1)
-                    line = line.strip()
-                    if not line:
-                        continue
-                    print(line, flush=True)
-                    payload = _parse_alert_line(line)
-                    if payload is not None:
-                        # 先消费可能刚由 snapshot() 写入的上一帧，再等待 ~80ms 抓取带框的当前告警帧
-                        _ = omv_run._v1_fb_dump(ser)
-                        time.sleep(0.08)
-                        fresh = omv_run._v1_fb_dump(ser)
-                        if fresh is not None:
-                            latest_img = fresh
-                        last_sent_at = _handle_alert(payload, latest_img, args, mail_cfg, last_sent_at)
+                stdout_buf = _drain_lines(
+                    chunk, stdout_buf, _fetch_fresh_v1, state, args, mail_cfg
+                )
 
             now = time.time()
             # 定期消费 JPEG_FB，保证板端帧缓冲不会长期锁在旧帧上
             if now - last_fb_poll >= 0.15:
                 polled = omv_run._v1_fb_dump(ser)
                 if polled is not None:
-                    latest_img = polled
+                    state["latest_img"] = polled
                 last_fb_poll = now
 
-            if args.test_email and now - started >= 2.2 and latest_img is not None:
-                snap_path = _save_snapshot(latest_img, args.save_dir, "test_alert")
-                print(f"[test-email] 已抓拍测试图: {snap_path}")
-                if not args.dry_run:
-                    mail_alert.send_alert_email(
-                        mail_cfg,
-                        alert_type="test",
-                        details={"faces": 0, "motions": 0, "area": 0, "frame": "test", "fps": "-"},
-                        image_path=snap_path,
-                        subject_prefix="[测试] ",
-                    )
-                    print(f"[test-email] 测试邮件已成功发送至 {mail_cfg.receiver_email}")
-                return 0
+            if args.test_email and now - started >= 2.2 and state["latest_img"] is not None:
+                return _send_test_email_and_exit(state["latest_img"], args, mail_cfg)
 
             if args.duration > 0 and now - started >= args.duration:
                 print(f"监控运行满 {args.duration:.1f}s，正常退出。")
@@ -192,6 +208,111 @@ def _watch_v1(port: str, script_source: str, args, mail_cfg) -> int:
             ser.close()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _v2_frame_to_pil(frame):
+    if not frame:
+        return None
+    w = int(frame.get("width", 0))
+    h = int(frame.get("height", 0))
+    data = frame.get("data")
+    if w <= 0 or h <= 0 or not data:
+        return None
+    from PIL import Image
+
+    return Image.frombytes("RGB", (w, h), bytes(data))
+
+
+def _watch_v2(port: str, script_source: str, args, mail_cfg) -> int:
+    try:
+        import openmv
+    except ImportError as exc:
+        print(f"错误: 缺少 openmv Python 包: {exc}", file=sys.stderr)
+        return 2
+
+    state = {"latest_img": None, "last_sent_at": 0.0}
+    stdout_buf = ""
+    camera = None
+
+    try:
+        try:
+            camera = openmv.Camera(port, timeout=args.timeout)
+        except TypeError:
+            camera = openmv.Camera(port)
+        if hasattr(camera, "connect"):
+            camera.connect()
+    except Exception as exc:  # noqa: BLE001
+        print(f"错误: 无法通过 Protocol V2 连接相机 ({exc})", file=sys.stderr)
+        omv_run.connection_hints(exc)
+        return 1
+
+    def _fetch_fresh_v2():
+        _ = camera.read_frame()
+        time.sleep(0.08)
+        return _v2_frame_to_pil(camera.read_frame())
+
+    try:
+        ver = getattr(camera, "verinfo", {}) or {}
+        fw_ver = ver.get("firmware_version")
+        bl_ver = ver.get("bootloader_version")
+        if fw_ver:
+            fw_str = "v{}.{}.{}".format(*fw_ver)
+            bl_str = "v{}.{}.{}".format(*bl_ver) if bl_ver else "unknown"
+            print(f"已连接 OpenMV Protocol V2: {fw_str} (Bootloader {bl_str})")
+        else:
+            print(f"已连接 OpenMV Protocol V2: {port}")
+
+        try:
+            camera.stop()
+        except Exception:  # noqa: BLE001
+            pass
+        camera.exec(script_source)
+        camera.streaming(True)
+
+        started = time.time()
+        last_fb_poll = 0.0
+
+        while True:
+            raw_out = camera.read_stdout()
+            if raw_out:
+                chunk = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else str(raw_out)
+                stdout_buf = _drain_lines(
+                    chunk, stdout_buf, _fetch_fresh_v2, state, args, mail_cfg
+                )
+
+            now = time.time()
+            if now - last_fb_poll >= 0.12:
+                polled = _v2_frame_to_pil(camera.read_frame())
+                if polled is not None:
+                    state["latest_img"] = polled
+                last_fb_poll = now
+
+            if args.test_email and now - started >= 2.2 and state["latest_img"] is not None:
+                return _send_test_email_and_exit(state["latest_img"], args, mail_cfg)
+
+            if args.duration > 0 and now - started >= args.duration:
+                print(f"监控运行满 {args.duration:.1f}s，正常退出。")
+                return 0
+
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        print("\n已停止监控。")
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        print(f"错误: Protocol V2 监控异常退出: {exc}", file=sys.stderr)
+        omv_run.connection_hints(exc)
+        return 1
+    finally:
+        if camera is not None:
+            try:
+                camera.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            if hasattr(camera, "disconnect"):
+                try:
+                    camera.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def main() -> int:
@@ -226,13 +347,16 @@ def main() -> int:
     with open(args.script, "r", encoding="utf-8") as f:
         script_source = f.read()
 
-    rc = _watch_v1(port, script_source, args, mail_cfg)
-    if rc != -1:
-        return rc
+    if args.protocol in ("auto", "v1"):
+        rc = _watch_v1(port, script_source, args, mail_cfg)
+        if rc != -1:
+            return rc
+        if args.protocol == "v1":
+            print("错误: 未检测到 OpenMV Protocol V1 设备。", file=sys.stderr)
+            omv_run.connection_hints("已显式指定 Protocol V1 握手但设备未响应")
+            return 1
 
-    print("错误: 未检测到 OpenMV Protocol V1 设备。", file=sys.stderr)
-    omv_run.connection_hints("当前 watch 守护脚本使用 Protocol V1 握手")
-    return 1
+    return _watch_v2(port, script_source, args, mail_cfg)
 
 
 if __name__ == "__main__":

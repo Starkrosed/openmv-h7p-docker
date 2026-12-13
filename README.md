@@ -60,8 +60,9 @@ cp .env.example .env
 ./scripts/omv.sh preview                  # 默认运行 watch_alert.py
 ./scripts/omv.sh preview test.py          # 也可预览指定脚本，按 Ctrl-C 或 ./scripts/omv.sh stop 停止
 
-# 烧录固件（板子需要先进入 DFU/bootloader 模式）
-./scripts/omv.sh flash OpenMV_Firmware_v5.0.0.bin
+# 烧录固件（支持 v5+ 多分区 DFU、官方 .zip 与 Bootloader 恢复）
+./scripts/omv.sh flash firmware/v5.0.1 --erase-fs
+./scripts/omv.sh flash firmware/v5.0.1/bootloader.bin --bootloader-recovery --dry-run
 ```
 
 `run` 会转发 `examples/cam_smoke.py`。需要更多参数时，`omv_run.py` 支持
@@ -71,11 +72,14 @@ cp .env.example .env
 ./scripts/omv.sh run examples/cam_smoke.py --port /dev/ttyACM0 --timeout 8
 ```
 
-## 固件兼容性与降级
+## 固件兼容性与 v5.0.1 AI 能力
 
-- **自动双协议支持**：`scripts/omv_run.py` 默认使用 `--protocol auto`，会优先检测 **Protocol V1（v4.x，例如 v4.4.3）**，若未响应则自动切到 **Protocol V2（v5.0.0+，`openmv.Camera`）**，因此无论是老固件还是 v5+ 固件，`run` 与 `capture` 都可以直接使用。
-- **v5.0.0+（Protocol V2）**：`examples/cam_smoke.py` 使用 `csi.CSI` 驱动。
-- **v4.x（Protocol V1）**：`csi` 模块不存在时，`examples/cam_smoke.py` 会自动回退到 `sensor` 模块，同样支持 `run` 打印心跳和 `capture` 抓帧。若需交互式 REPL，可使用 `./scripts/omv.sh repl`（或在 `mpremote` 时加 `resume`）。
+- **当前验证固件**：已在 **OpenMV Cam H7 Plus (`OPENMV4P`) `v5.0.1`（Bootloader `v1.0.3` DFU `37C5:924A`，运行时 USB `37C5:124A`，Protocol V2）** 与旧版 `v4.4.3`（Protocol V1 `1209:abd1`）完成适配验证。
+- **自动双协议支持**：`scripts/omv_run.py`、`scripts/omv_watch.py` 与 `scripts/omv_preview.py` 均默认 `--protocol auto`，同时兼容 Protocol V1（v4.x）与 Protocol V2（v5.0+，`openmv.Camera`）。
+- **板端 AI 与视觉报警（`watch_alert.py`）**：
+  - 在 `v5.0+` 上优先加载 `/rom/` 内置 TFLite 模型（`fomo_face_detection.tflite` 人脸检测、`person_detect.tflite` 人形分类、`yolo_lc_192.tflite` 人形框定位），并结合背景帧差移动检测与 `csi.CSI` 驱动；
+  - 在 `v4.x` 上自动回退到 `sensor` + 内置 Haar 正脸级联 + 帧差检测。
+- **跨代刷写与恢复（`scripts/omv_flash.py`）**：`./scripts/omv.sh flash <firmware_dir|zip>` 支持在运行时自动切入 DFU 并依次刷写可选擦除（`-a 3`）、主固件（`-a 2`）和 `/rom` 模型镜像（`-a 4`）；若需从低于 `v4.7.0` 的旧 Bootloader 跨代升级或变砖救援，短接 `BOOT` 与 `3.3V` 进入 STM32 ROM DFU（`0483:df11`）后使用 `--bootloader-recovery` 先写入新版 `bootloader.bin`。
 
 ## 常见排查
 

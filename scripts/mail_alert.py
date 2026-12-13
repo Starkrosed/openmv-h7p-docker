@@ -113,8 +113,10 @@ def send_alert_email(
     subject = f"{subject_prefix}📷 OpenMV 监控提醒：{label}（{now_str}）"
 
     faces = details.get("faces", 0)
+    persons = details.get("persons", 0)
     motions = details.get("motions", 0)
     area = details.get("area", 0)
+    detector = details.get("detector", "")
     frame_no = details.get("frame", "-")
     fps = details.get("fps", "-")
 
@@ -122,10 +124,11 @@ def send_alert_email(
         f"OpenMV H7 Plus 监控告警\n"
         f"时间: {now_str}\n"
         f"触发类型: {label} ({alert_type})\n"
+        f"AI 检测人形数: {persons}\n"
         f"人脸数: {faces}\n"
         f"移动目标块数: {motions}\n"
         f"运动像素面积: {area}\n"
-        f"帧号 / FPS: {frame_no} / {fps}\n"
+        f"帧号 / FPS: {frame_no} / {fps}" + (f" ({detector})" if detector else "") + "\n"
     )
 
     img_block = ""
@@ -143,7 +146,7 @@ def send_alert_email(
   <table style="border-collapse:collapse; font-size:14px;">
     <tr><td style="padding:4px 12px 4px 0; color:#666;">触发时间</td><td>{now_str}</td></tr>
     <tr><td style="padding:4px 12px 4px 0; color:#666;">检测类型</td><td><strong>{label}</strong> ({alert_type})</td></tr>
-    <tr><td style="padding:4px 12px 4px 0; color:#666;">人脸目标数</td><td>{faces}</td></tr>
+    <tr><td style="padding:4px 12px 4px 0; color:#666;">AI 人形 / 人脸</td><td>{persons} / {faces}</td></tr>
     <tr><td style="padding:4px 12px 4px 0; color:#666;">移动目标块</td><td>{motions}（面积 {area} px）</td></tr>
     <tr><td style="padding:4px 12px 4px 0; color:#666;">帧号 / 帧率</td><td>{frame_no} / {fps} FPS</td></tr>
   </table>

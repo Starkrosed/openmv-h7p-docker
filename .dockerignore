@@ -2,5 +2,12 @@
 __pycache__
 *.pyc
 *.png
+*.jpg
 alerts
+backups
+firmware
+.env
+.env.*
+!.env.example
+.omv.local
 .git

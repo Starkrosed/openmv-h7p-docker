@@ -407,6 +407,15 @@ def run_v2(port, script_source, args):
         except TypeError:
             # 老版本 openmv.Camera 可能没有 timeout 参数。
             camera = openmv.Camera(port)
+        if hasattr(camera, "connect"):
+            camera.connect()
+        ver = getattr(camera, "verinfo", {}) or {}
+        fw_ver = ver.get("firmware_version")
+        bl_ver = ver.get("bootloader_version")
+        if fw_ver:
+            fw_str = "v{}.{}.{}".format(*fw_ver)
+            bl_str = "v{}.{}.{}".format(*bl_ver) if bl_ver else "unknown"
+            print("已连接 OpenMV Protocol V2: {} (Bootloader {})".format(fw_str, bl_str))
     except Exception as exc:  # noqa: BLE001 - 需要把底层错误转成可操作提示
         print("错误: 无法打开相机 ({})".format(exc), file=sys.stderr)
         connection_hints(exc)
@@ -441,7 +450,12 @@ def run_v2(port, script_source, args):
                         sys.stdout.flush()
                     camera.read_frame()
                     time.sleep(0.05)
+            # 先尝试跳过最多 1 帧缓冲旧帧；若超出剩余等待时间则保留已拿到的最新有效帧
             frame = wait_for_frame(camera, args.max_wait)
+            if frame:
+                fresher = wait_for_frame(camera, min(0.8, max(0.2, args.max_wait / 4.0)))
+                if fresher:
+                    frame = fresher
             if not frame:
                 print(
                     "错误: 在 {:.1f}s 内没有收到图像帧".format(args.max_wait),

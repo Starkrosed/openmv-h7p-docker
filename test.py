@@ -18,6 +18,7 @@ try:
     cam.reset()
     cam.pixformat(csi.RGB565)
     cam.framesize(csi.QVGA)
+    cam.snapshot(time=800)
 
     def snapshot():
         return cam.snapshot()
@@ -32,6 +33,24 @@ except ImportError:
 
     def snapshot():
         return sensor.snapshot()
+
+
+def _val(attr):
+    return attr() if callable(attr) else attr
+
+
+def _draw_cross(img, x, y, **kwargs):
+    try:
+        img.draw_cross((x, y), **kwargs)
+    except TypeError:
+        img.draw_cross(x, y, **kwargs)
+
+
+def _draw_string(img, x, y, text, **kwargs):
+    try:
+        img.draw_string((x, y), text, **kwargs)
+    except TypeError:
+        img.draw_string(x, y, text, **kwargs)
 
 
 clock = time.clock()
@@ -49,12 +68,13 @@ try:
         w, h = img.width(), img.height()
         roi = (w // 2 - 50, h // 2 - 50, 100, 100)
         stats = img.get_statistics(roi=roi)
-        l_mean = stats.l_mean()
+        l_mean = _val(stats.l_mean)
         fps = clock.fps()
 
         img.draw_rectangle(roi, color=(255, 255, 0), thickness=2)
-        img.draw_cross(w // 2, h // 2, color=(0, 255, 0), size=12, thickness=2)
-        img.draw_string(
+        _draw_cross(img, w // 2, h // 2, color=(0, 255, 0), size=12, thickness=2)
+        _draw_string(
+            img,
             6,
             6,
             "F:{} FPS:{:.1f} L:{}".format(frame_idx, fps, l_mean),
