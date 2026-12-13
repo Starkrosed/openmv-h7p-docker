@@ -57,8 +57,9 @@ cp .env.example .env
 ./scripts/omv.sh capture test.py test_capture.png --delay 2.0
 
 # 浏览器实时 MJPEG 图传预览（在浏览器打开 http://127.0.0.1:8088）
-./scripts/omv.sh preview                  # 默认运行 watch_alert.py
-./scripts/omv.sh preview test.py          # 也可预览指定脚本，按 Ctrl-C 或 ./scripts/omv.sh stop 停止
+./scripts/omv.sh preview                  # 默认运行 watch_alert.py（分时 AI + 实时运动框）
+./scripts/omv.sh preview test.py          # 轻量叠加预览（~40 FPS），按 Ctrl-C 或 ./scripts/omv.sh stop 停止
+./scripts/omv.sh preview --quality 60     # 进一步降低单帧 JPEG 体积与 USB 传输耗时
 
 # 烧录固件（支持 v5+ 多分区 DFU、官方 .zip 与 Bootloader 恢复）
 ./scripts/omv.sh flash firmware/v5.0.1 --erase-fs
@@ -71,6 +72,25 @@ cp .env.example .env
 ```bash
 ./scripts/omv.sh run examples/cam_smoke.py --port /dev/ttyACM0 --timeout 8
 ```
+
+## 网页图传延迟说明
+
+`preview` 的端到端延迟 ≈ 板端单帧耗时（采集 → 识别 → 画框 → `img.flush()`）+ USB 取帧 + 浏览器渲染。
+项目已对全链路做了低延迟优化：
+
+- **板端视频帧与 AI 推理解耦（`watch_alert.py`）**：
+  - 将每帧的实时运动检测（~11 ms）与 AI 模型推理分时解耦，每次最多执行单个轻量模型（`fomo_face` / `person_cls`），
+    并在推理完成后立即重新 `snapshot()` 采集最新帧叠加检测框输出，避免把推理前滞后数百毫秒的旧画面发往浏览器；
+  - 实时预览模式下默认跳过单次耗时 ~480 ms 的 `yolo_lc_192` 全身框推理（如需保留可加 `--full-ai`），彻底消除半秒级周期卡顿。
+- **STM32H7 硬件 JPEG 压缩控流**：板端在 `img.flush()` 前按 `--quality`（默认 `75`）执行硬件 JPEG 编码，
+  将 320×240 单帧体积从 ~22 KB 压至 ~8–11 KB，12 Mbps USB Full-Speed 单帧取帧耗时缩短约一半（~18 ms）。
+- **每帧结束后立即补发 MJPEG 分隔符**：浏览器（`MultipartImageResourceParser`）必须收到下一个 `--frame` 分隔符才渲染当前帧；
+  服务端在每帧尾部紧跟分隔符并开启 `TCP_NODELAY` 立即冲刷，消除固定滞后一整帧的缓冲延迟。
+- **Protocol V2 事件驱动 + `select` 唤醒 + JPEG 零转码透传**：收到板端帧就绪事件后立刻读取并原样转发 JPEG，
+  不再做“JPEG → RGB → JPEG”二次编解码，串口日志降频为 0.3 s 节流读取；前端标签页从后台切回时自动重连丢弃积压旧帧。
+
+网页顶部会实时显示「图传 FPS · 取帧 xx ms」，可用于区分板端帧率与 USB 传输耗时；若只需纯粹高帧率画面，可运行
+`./scripts/omv.sh preview test.py`（约 40 FPS）或调低 `--quality 60`。
 
 ## 固件兼容性与 v5.0.1 AI 能力
 

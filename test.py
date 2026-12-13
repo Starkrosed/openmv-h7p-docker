@@ -53,6 +53,21 @@ def _draw_string(img, x, y, text, **kwargs):
         img.draw_string(x, y, text, **kwargs)
 
 
+STREAM_JPEG_QUALITY = int(globals().get("OMV_STREAM_QUALITY", 75))
+
+
+def _flush_frame(img, quality):
+    if 0 < quality < 100:
+        try:
+            img.compress(quality=quality)
+        except Exception:
+            try:
+                img.to_jpeg(quality=quality, copy=False)
+            except Exception:
+                pass
+    img.flush()
+
+
 clock = time.clock()
 frame_idx = 0
 
@@ -81,17 +96,17 @@ try:
             color=(0, 255, 255),
             scale=2,
         )
-        # 把叠加后的图像刷入帧缓冲，确保桌面/抓取工具拿到带标注的画面
-        img.flush()
+        # 把叠加后的图像经硬件 JPEG 压缩后刷入帧缓冲，减小 USB 传输体积并保留标注画面
+        _flush_frame(img, STREAM_JPEG_QUALITY)
 
         # 绿色 LED 随心跳闪烁
         if led_green is not None:
-            if frame_idx % 2 == 0:
+            if frame_idx % 4 == 0:
                 led_green.on()
             else:
                 led_green.off()
 
-        if frame_idx % 5 == 1 or frame_idx <= 3:
+        if frame_idx % 15 == 1 or frame_idx <= 3:
             print(
                 "frame={} size={}x{} fps={:.2f} center_L={} mem_free={}".format(
                     frame_idx, w, h, fps, l_mean, gc.mem_free()

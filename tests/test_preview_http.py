@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """验证 omv_preview 的 HTTP/MJPEG 实时图传接口与帧状态同步逻辑（无需真实硬件）。"""
 
-from http.server import ThreadingHTTPServer
 import io
 import json
 import os
@@ -29,7 +28,9 @@ def _make_jpeg_bytes(color=(30, 180, 90)) -> bytes:
 class PreviewServerTests(unittest.TestCase):
     def setUp(self):
         self.state = omv_preview.PreviewState(script_name="watch_alert.py")
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), omv_preview.make_handler(self.state))
+        self.server = omv_preview.PreviewHTTPServer(
+            ("127.0.0.1", 0), omv_preview.make_handler(self.state)
+        )
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -49,6 +50,7 @@ class PreviewServerTests(unittest.TestCase):
             html = resp.read().decode("utf-8")
             self.assertIn("/stream.mjpg", html)
             self.assertIn("/status.json", html)
+            self.assertIn("visibilitychange", html)
 
         # 2. 注入两帧并验证 /status.json 与 /snapshot.jpg
         self.state.set_connection(True, protocol="Protocol V1", firmware="v4.4.3")
@@ -93,6 +95,110 @@ class PreviewServerTests(unittest.TestCase):
             self.assertGreaterEqual(collected.count(b"--frame"), 2)
             self.assertIn(b"Content-Type: image/jpeg", collected)
         pusher.join(timeout=1.0)
+
+    def test_mjpeg_frame_terminated_without_waiting_for_next_frame(self):
+        # 浏览器要等到“下一个分隔符”才会渲染当前帧：服务端必须在发完每帧后立即补发分隔符，
+        # 否则画面会固定多滞后一整帧。这里只推送一帧，验证客户端不等第二帧就能拿到完整帧。
+        jpg = _make_jpeg_bytes((10, 20, 30))
+        self.state.update_frame(jpg, 64, 48)
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/stream.mjpg", timeout=3) as resp:
+            collected = b""
+            deadline = time.time() + 2.0
+            while collected.count(b"--frame\r\n") < 2 and time.time() < deadline:
+                collected += resp.read1(65536)
+        self.assertTrue(collected.startswith(b"--frame\r\n"))
+        self.assertEqual(collected.count(b"--frame\r\n"), 2)
+        part = collected.split(b"--frame\r\n")[1]
+        headers, body = part.split(b"\r\n\r\n", 1)
+        self.assertIn(b"Content-Length: %d" % len(jpg), headers)
+        self.assertEqual(body, jpg + b"\r\n")
+
+    def test_v2_jpeg_passthrough_and_raw_encode(self):
+        import struct
+
+        jpg = _make_jpeg_bytes((90, 80, 70))
+        hdr = struct.pack("<IIIII", 64, 48, omv_preview.PIXFORMAT_JPEG, len(jpg), 20)
+        self.assertEqual(omv_preview._v2_frame_to_jpeg(hdr + jpg, 85), (64, 48, jpg))
+
+        gray = bytes(range(64)) * 48  # 64x48 GRAYSCALE
+        hdr = struct.pack("<IIIII", 64, 48, 0x08020001, 1, 20)
+        w, h, out = omv_preview._v2_frame_to_jpeg(hdr + gray, 85)
+        self.assertEqual((w, h), (64, 48))
+        self.assertEqual(Image.open(io.BytesIO(out)).size, (64, 48))
+
+    def test_v2_event_driven_grab(self):
+        import struct
+
+        frames = [_make_jpeg_bytes((200, 0, 0)), _make_jpeg_bytes((0, 200, 0))]
+        state = self.state
+
+        class FakeCamera:
+            """模拟板端：只有推送过帧事件后锁才会成功，并统计无效的锁请求次数。"""
+
+            def __init__(self):
+                self.frame_event = False
+                self.pending = None
+                self.polls = 0
+                self.poll_events()  # 启动时板端已推送第一帧事件
+                self.polls = 0
+                self.locks = 0
+                self.failed_locks = 0
+                self.stdout_reads = 0
+
+            def poll_events(self):
+                self.polls += 1
+                if self.pending is None and frames:
+                    data = frames.pop(0)
+                    self.pending = struct.pack("<IIIII", 64, 48, omv_preview.PIXFORMAT_JPEG, len(data), 20) + data
+                    self.frame_event = True
+                elif self.pending is None and not frames and state.frame_seq >= 2:
+                    state.stop_event.set()
+
+            def _channel_lock(self, _sid):
+                self.locks += 1
+                if self.pending is None:
+                    self.failed_locks += 1
+                    return False
+                return True
+
+            def _channel_size(self, _sid):
+                return len(self.pending)
+
+            def _channel_read(self, _sid, offset, length):
+                return self.pending[offset:offset + length]
+
+            def _channel_unlock(self, _sid):
+                self.pending = None
+
+            def read_stdout(self):
+                self.stdout_reads += 1
+                return "hello from board\n" if self.stdout_reads == 1 else None
+
+        class Args:
+            quality = 85
+
+        cam = FakeCamera()
+        worker = threading.Thread(target=omv_preview._stream_v2_fast, args=(cam, 1, Args, state), daemon=True)
+        worker.start()
+        worker.join(timeout=3.0)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(state.frame_seq, 2)
+        self.assertIn("hello from board", state.snapshot_status()["logs"])
+        # 完全由事件驱动：不应出现“没有新帧却发锁请求”的无效往返
+        self.assertEqual(cam.failed_locks, 0)
+        self.assertEqual(cam.locks, 2)
+        self.assertEqual(state.latest_jpeg[:2], b"\xff\xd8")
+
+    def test_prepare_script_source_injects_only_supported_scripts(self):
+        plain = "import time\nprint('hi')\n"
+        self.assertEqual(omv_preview.prepare_script_source(plain, quality=60), plain)
+
+        configurable = 'q = int(globals().get("OMV_STREAM_QUALITY", 75))\n'
+        injected = omv_preview.prepare_script_source(configurable, quality=60, full_ai=False)
+        self.assertTrue(injected.startswith("OMV_STREAM_QUALITY = 60\nOMV_PREVIEW_FAST = True\n"))
+        injected_full = omv_preview.prepare_script_source(configurable, quality=120, full_ai=True)
+        self.assertIn("OMV_STREAM_QUALITY = 95\n", injected_full)
+        self.assertIn("OMV_PREVIEW_FAST = False\n", injected_full)
 
     def test_v1_jpeg_passthrough_helper(self):
         # 当板端已回传 JPEG (bpp > 2) 时应零解码直接返回原字节
